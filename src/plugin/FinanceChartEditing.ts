@@ -13,12 +13,16 @@
  * - Upcast 时，从 HTML data-属性中恢复 uuid
  */
 
-import { Plugin, type Editor } from 'ckeditor5'
+import { Plugin, Widget, toWidget, type Editor } from 'ckeditor5'
 import { syncAliveUuids } from '../pool/chartInstancePool'
 
 export class FinanceChartEditing extends Plugin {
   static get pluginName() {
     return 'FinanceChartEditing' as const
+  }
+
+  static get requires() {
+    return [Widget] as const
   }
 
   init(): void {
@@ -63,15 +67,16 @@ export class FinanceChartEditing extends Plugin {
     const conversion = this.editor.conversion
 
     // ===== Downcast：Model → 编辑视图 =====
+    // 使用手动转换器，因为需要同时创建 Widget 容器 + 内部 RawElement
     conversion.for('editingDowncast').elementToElement({
       model: 'financeChart',
       view: (modelElement, { writer }) => {
         const uuid = modelElement.getAttribute('uuid') as string
         const symbol = (modelElement.getAttribute('symbol') as string) || 'STOCK'
 
-        // 创建一个 Widget 容器
-        // 使用 RawElement 或 UIElement 来避免 CKEditor 的 View diffing 干扰 React
-        const container = writer.createRawElement(
+        // 1. 创建内部 RawElement —— React 将挂载到此节点
+        // RawElement 的内部 DOM 不受 CKEditor View diffing 管控
+        const rawElement = writer.createRawElement(
           'div',
           {
             class: 'finance-chart-widget',
@@ -79,13 +84,9 @@ export class FinanceChartEditing extends Plugin {
             'data-chart-symbol': symbol,
           },
           (domElement) => {
-            // 这个回调在真实 DOM 创建后执行
-            // 我们在这里触发 React 渲染（通过自定义事件）
-            // React 组件会监听这个事件来知道何时挂载
             domElement.setAttribute('data-chart-uuid', uuid)
             domElement.setAttribute('data-chart-symbol', symbol)
 
-            // 存储 chartOptions 到 DOM dataset（序列化后）
             const options = modelElement.getAttribute('chartOptions')
             if (options) {
               domElement.dataset.chartOptions = JSON.stringify(options)
@@ -93,7 +94,16 @@ export class FinanceChartEditing extends Plugin {
           }
         )
 
-        return container
+        // 2. 创建外层 ContainerElement 并包裹为 Widget
+        // toWidget() 会为容器添加选中态、拖拽手柄等 Widget 行为
+        const containerElement = writer.createContainerElement('div', {
+          class: 'finance-chart-wrapper',
+        })
+        writer.insert(writer.createPositionAt(containerElement, 0), rawElement)
+
+        return toWidget(containerElement, writer, {
+          label: `Stock chart: ${symbol}`,
+        })
       },
     })
 

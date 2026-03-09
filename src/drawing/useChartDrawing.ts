@@ -1,11 +1,19 @@
 /**
  * useChartDrawing —— K线图自定义绘图交互引擎
  *
- * 核心架构：
- * 1. 状态机管理交互模式（IDLE / DRAWING / DRAGGING）
- * 2. ZRender 事件接管，解决与 ECharts 原生交互的冲突
- * 3. 逻辑数据坐标持久化，像素坐标仅在渲染时实时计算
- * 4. 监听 dataZoom / resize 事件，确保图形锚定不漂移
+ * 交互模型（参考富途）：
+ *   1. 用户在工具栏选择工具（趋势线、矩形等）
+ *   2. 在图表上 **点击** 第一个点 → 进入 DRAWING 状态
+ *   3. 移动鼠标 → 实时预览图形
+ *   4. **点击** 第二个点 → 确认图形，工具自动取消激活回到 IDLE
+ *   5. 水平线特殊：单击一次即完成
+ *
+ * 拖拽编辑：
+ *   无工具激活时，鼠标按住已有图形的控制点/线体可拖拽调整
+ *
+ * 坐标系：
+ *   State 中只存逻辑坐标 (categoryIndex, price)
+ *   渲染时通过 convertToPixel 实时转像素
  */
 
 import { useRef, useCallback, useEffect, useState } from 'react'
@@ -14,777 +22,832 @@ import { v4 as uuidv4 } from 'uuid'
 import type {
   DataPoint,
   DrawingElement,
-  TrendLineData,
-  FibonacciData,
+  TwoPointElement,
   InteractionState,
   DrawingToolType,
   DragTarget,
+  ThreeDrivesData,
 } from './types'
 
-/**
- * Graphic 元素配置的工作类型
- * ECharts 的 GraphicComponentOption 类型体系较为复杂，
- * 这里使用 Record 来简化内部构建，最终通过 setOption 传入时兼容。
- */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-type GraphicElement = Record<string, any>
+type GE = Record<string, any>
 
-/** 控制点的命中检测半径（像素） */
-const CONTROL_POINT_RADIUS = 8
-/** 线段的命中检测容差（像素） */
-const LINE_HIT_TOLERANCE = 6
-/** 斐波那契回撤的标准比例 */
+const CTRL_R = 6          // 控制点半径
+const HIT_TOL = 6         // 线段命中容差
 const FIB_LEVELS = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1]
 
-// ========================
-// 坐标转换工具函数
-// ========================
+// ================================================================
+// 坐标转换
+// ================================================================
 
-/**
- * 将逻辑数据坐标转换为屏幕像素坐标
- *
- * 原理：利用 ECharts 的 convertToPixel API，传入 seriesIndex: 0
- * （对应第一个 K 线系列），将 [categoryIndex, price] 映射为 [px_x, px_y]。
- *
- * 注意：categoryIndex 必须是数字索引（0, 1, 2...），不能是日期字符串，
- * 因为 category 轴内部使用索引进行像素映射。
- */
-function dataToPixel(
-  chart: echarts.ECharts,
-  point: DataPoint
-): [number, number] | null {
+/** 逻辑坐标 → 像素 */
+function toPixel(c: echarts.ECharts, p: DataPoint): [number, number] | null {
   try {
-    const pixel = chart.convertToPixel(
-      { seriesIndex: 0 },
-      [point.categoryIndex, point.value]
-    )
-    if (!pixel || !isFinite(pixel[0]) || !isFinite(pixel[1])) return null
-    return pixel as [number, number]
-  } catch {
-    return null
-  }
+    const px = c.convertToPixel({ seriesIndex: 0 }, [p.categoryIndex, p.value])
+    return px && isFinite(px[0]) && isFinite(px[1]) ? (px as [number, number]) : null
+  } catch { return null }
 }
 
-/**
- * 将屏幕像素坐标反算为逻辑数据坐标
- *
- * 原理：利用 ECharts 的 convertFromPixel API，将鼠标当前像素位置
- * 反算为 [categoryIndex, price]。
- *
- * categoryIndex 会被四舍五入到最近的整数，确保锚定到具体的 K 线柱子上。
- */
-function pixelToData(
-  chart: echarts.ECharts,
-  px: number,
-  py: number
-): DataPoint | null {
+/** 像素 → 逻辑坐标 */
+function toData(c: echarts.ECharts, x: number, y: number): DataPoint | null {
   try {
-    const data = chart.convertFromPixel(
-      { seriesIndex: 0 },
-      [px, py]
-    ) as [number, number]
-    if (!data || !isFinite(data[0]) || !isFinite(data[1])) return null
-    return {
-      // 四舍五入到最近的 K 线柱子
-      categoryIndex: Math.round(data[0]),
-      value: data[1],
-    }
-  } catch {
-    return null
-  }
+    const d = c.convertFromPixel({ seriesIndex: 0 }, [x, y]) as [number, number]
+    return d && isFinite(d[0]) && isFinite(d[1])
+      ? { categoryIndex: Math.round(d[0]), value: d[1] }
+      : null
+  } catch { return null }
 }
 
-// ========================
-// 命中检测工具函数
-// ========================
+// ================================================================
+// 命中检测
+// ================================================================
 
-/** 判断像素点是否命中某个控制点 */
-function hitTestControlPoint(
-  mx: number,
-  my: number,
-  cx: number,
-  cy: number
-): boolean {
-  const dx = mx - cx
-  const dy = my - cy
-  return dx * dx + dy * dy <= CONTROL_POINT_RADIUS * CONTROL_POINT_RADIUS
+function hitCircle(mx: number, my: number, cx: number, cy: number): boolean {
+  return (mx - cx) ** 2 + (my - cy) ** 2 <= (CTRL_R + 2) ** 2
 }
 
-/** 判断像素点是否命中线段（点到线段的距离） */
-function hitTestLine(
-  mx: number,
-  my: number,
-  x1: number,
-  y1: number,
-  x2: number,
-  y2: number
-): boolean {
-  const dx = x2 - x1
-  const dy = y2 - y1
+function hitLine(mx: number, my: number, x1: number, y1: number, x2: number, y2: number): boolean {
+  const dx = x2 - x1, dy = y2 - y1
   const lenSq = dx * dx + dy * dy
-  if (lenSq === 0) return hitTestControlPoint(mx, my, x1, y1)
-  // 投影参数 t，裁剪到 [0, 1] 范围
+  if (lenSq === 0) return hitCircle(mx, my, x1, y1)
   let t = ((mx - x1) * dx + (my - y1) * dy) / lenSq
   t = Math.max(0, Math.min(1, t))
-  const projX = x1 + t * dx
-  const projY = y1 + t * dy
-  const distSq = (mx - projX) ** 2 + (my - projY) ** 2
-  return distSq <= LINE_HIT_TOLERANCE * LINE_HIT_TOLERANCE
+  return (mx - (x1 + t * dx)) ** 2 + (my - (y1 + t * dy)) ** 2 <= HIT_TOL ** 2
 }
 
-// ========================
-// Graphic 元素构建
-// ========================
-
-/**
- * 为单条趋势线生成 ECharts graphic 元素
- *
- * 包含：
- * - 连接线（line）
- * - 起点控制圆（circle）
- * - 终点控制圆（circle）
- *
- * 所有位置都通过 convertToPixel 实时计算，确保 dataZoom 后不漂移。
- */
-function buildTrendLineGraphic(
-  chart: echarts.ECharts,
-  element: TrendLineData
-): GraphicElement[] {
-  const startPx = dataToPixel(chart, element.start)
-  const endPx = dataToPixel(chart, element.end)
-  if (!startPx || !endPx) return []
-
-  const groupId = `drawing-${element.id}`
-  return [
-    {
-      type: 'group',
-      id: groupId,
-      children: [
-        // 连接线
-        {
-          type: 'line',
-          shape: {
-            x1: startPx[0],
-            y1: startPx[1],
-            x2: endPx[0],
-            y2: endPx[1],
-          },
-          style: {
-            stroke: '#FFD700',
-            lineWidth: 2,
-          },
-          silent: true, // 事件由 ZRender 全局处理，不由 graphic 元素自身处理
-        },
-        // 起点控制圆
-        {
-          type: 'circle',
-          shape: { cx: startPx[0], cy: startPx[1], r: CONTROL_POINT_RADIUS },
-          style: { fill: '#FFD700', stroke: '#fff', lineWidth: 1 },
-          silent: true,
-        },
-        // 终点控制圆
-        {
-          type: 'circle',
-          shape: { cx: endPx[0], cy: endPx[1], r: CONTROL_POINT_RADIUS },
-          style: { fill: '#FFD700', stroke: '#fff', lineWidth: 1 },
-          silent: true,
-        },
-      ],
-    },
-  ]
+/** 判断点是否在矩形边框附近 */
+function hitRectEdge(mx: number, my: number, x1: number, y1: number, x2: number, y2: number): boolean {
+  const left = Math.min(x1, x2), right = Math.max(x1, x2)
+  const top = Math.min(y1, y2), bottom = Math.max(y1, y2)
+  // 在矩形内部
+  if (mx < left - HIT_TOL || mx > right + HIT_TOL || my < top - HIT_TOL || my > bottom + HIT_TOL) return false
+  // 靠近四条边
+  const nearLeft = Math.abs(mx - left) <= HIT_TOL
+  const nearRight = Math.abs(mx - right) <= HIT_TOL
+  const nearTop = Math.abs(my - top) <= HIT_TOL
+  const nearBottom = Math.abs(my - bottom) <= HIT_TOL
+  const inXRange = mx >= left - HIT_TOL && mx <= right + HIT_TOL
+  const inYRange = my >= top - HIT_TOL && my <= bottom + HIT_TOL
+  return (nearLeft && inYRange) || (nearRight && inYRange) || (nearTop && inXRange) || (nearBottom && inXRange)
 }
 
-/**
- * 为斐波那契回撤生成 ECharts graphic 元素
- *
- * 包含：
- * - 在 start 和 end 之间按 FIB_LEVELS 比例绘制水平线
- * - 每条线旁标注比例文字
- * - 起止两端的控制圆
- */
-function buildFibonacciGraphic(
-  chart: echarts.ECharts,
-  element: FibonacciData
-): GraphicElement[] {
-  const startPx = dataToPixel(chart, element.start)
-  const endPx = dataToPixel(chart, element.end)
-  if (!startPx || !endPx) return []
+// ================================================================
+// Graphic 构建器
+// ================================================================
 
-  // 获取绘图区域的左右边界（用于水平线延伸）
-  let gridLeft = 60
-  let gridRight = 800
-  try {
-    // 通过两个极端点获取绘图区域像素范围
-    const option = chart.getOption() as { xAxis?: Array<{ data?: string[] }> }
-    const xData = option?.xAxis?.[0]?.data
-    if (xData && xData.length > 0) {
-      const leftPx = chart.convertToPixel({ seriesIndex: 0 }, [0, 0])
-      const rightPx = chart.convertToPixel(
-        { seriesIndex: 0 },
-        [xData.length - 1, 0]
-      )
-      if (leftPx && rightPx) {
-        gridLeft = leftPx[0] as number
-        gridRight = rightPx[0] as number
-      }
-    }
-  } catch {
-    // fallback to defaults
+function ctrlCircle(cx: number, cy: number, color: string): GE {
+  return {
+    type: 'circle',
+    shape: { cx, cy, r: CTRL_R },
+    style: { fill: color, stroke: '#fff', lineWidth: 1.5 },
+    silent: true,
   }
+}
 
-  const priceHigh = element.start.value
-  const priceLow = element.end.value
-  const priceRange = priceHigh - priceLow
+/** 趋势线 */
+function buildTrendLine(c: echarts.ECharts, el: TwoPointElement): GE[] {
+  const s = toPixel(c, el.start), e = toPixel(c, el.end)
+  if (!s || !e) return []
+  return [{
+    type: 'group', id: `d-${el.id}`,
+    children: [
+      { type: 'line', shape: { x1: s[0], y1: s[1], x2: e[0], y2: e[1] }, style: { stroke: '#FFD700', lineWidth: 2 }, silent: true },
+      ctrlCircle(s[0], s[1], '#FFD700'),
+      ctrlCircle(e[0], e[1], '#FFD700'),
+    ],
+  }]
+}
 
-  const children: GraphicElement[] = []
+/** 水平线 */
+function buildHorizontalLine(c: echarts.ECharts, el: TwoPointElement): GE[] {
+  const s = toPixel(c, el.start), e = toPixel(c, el.end)
+  if (!s || !e) return []
+  // 获取绘图区域的左右边界
+  let left = s[0], right = e[0]
+  try {
+    const opt = c.getOption() as { xAxis?: Array<{ data?: string[] }> }
+    const xData = opt?.xAxis?.[0]?.data
+    if (xData && xData.length > 0) {
+      const lp = c.convertToPixel({ seriesIndex: 0 }, [0, 0])
+      const rp = c.convertToPixel({ seriesIndex: 0 }, [xData.length - 1, 0])
+      if (lp && rp) { left = lp[0]; right = rp[0] }
+    }
+  } catch { /* fallback */ }
 
-  // 绘制每个斐波那契水平线
+  const y = s[1]
+  return [{
+    type: 'group', id: `d-${el.id}`,
+    children: [
+      { type: 'line', shape: { x1: left, y1: y, x2: right, y2: y }, style: { stroke: '#FF6B6B', lineWidth: 1.5, lineDash: [6, 4] }, silent: true },
+      // 价格标注
+      { type: 'text', x: right + 4, y: y - 6, style: { text: el.start.value.toFixed(2), fill: '#FF6B6B', fontSize: 11 }, silent: true },
+      ctrlCircle(s[0], y, '#FF6B6B'),
+    ],
+  }]
+}
+
+/** 矩形 */
+function buildRectangle(c: echarts.ECharts, el: TwoPointElement): GE[] {
+  const s = toPixel(c, el.start), e = toPixel(c, el.end)
+  if (!s || !e) return []
+  const x = Math.min(s[0], e[0]), y = Math.min(s[1], e[1])
+  const w = Math.abs(e[0] - s[0]), h = Math.abs(e[1] - s[1])
+  return [{
+    type: 'group', id: `d-${el.id}`,
+    children: [
+      { type: 'rect', shape: { x, y, width: w, height: h }, style: { fill: 'rgba(74, 158, 255, 0.1)', stroke: '#4A9EFF', lineWidth: 1.5 }, silent: true },
+      ctrlCircle(s[0], s[1], '#4A9EFF'),
+      ctrlCircle(e[0], e[1], '#4A9EFF'),
+      ctrlCircle(s[0], e[1], '#4A9EFF'),
+      ctrlCircle(e[0], s[1], '#4A9EFF'),
+    ],
+  }]
+}
+
+/** 椭圆 */
+function buildEllipse(c: echarts.ECharts, el: TwoPointElement): GE[] {
+  const s = toPixel(c, el.start), e = toPixel(c, el.end)
+  if (!s || !e) return []
+  const cx = (s[0] + e[0]) / 2, cy = (s[1] + e[1]) / 2
+  const rx = Math.abs(e[0] - s[0]) / 2, ry = Math.abs(e[1] - s[1]) / 2
+  return [{
+    type: 'group', id: `d-${el.id}`,
+    children: [
+      {
+        type: 'ring', // 用 circle + 描边模拟椭圆（ECharts graphic 不支持原生 ellipse）
+        // 实际使用 polyline 近似椭圆
+      },
+      // 用多段折线近似椭圆
+      ...buildEllipsePath(cx, cy, rx, ry),
+      ctrlCircle(s[0], s[1], '#E6A23C'),
+      ctrlCircle(e[0], e[1], '#E6A23C'),
+    ],
+  }]
+}
+
+/** 用 polyline 近似绘制椭圆 */
+function buildEllipsePath(cx: number, cy: number, rx: number, ry: number): GE[] {
+  const points: number[][] = []
+  const segments = 64
+  for (let i = 0; i <= segments; i++) {
+    const angle = (2 * Math.PI * i) / segments
+    points.push([cx + rx * Math.cos(angle), cy + ry * Math.sin(angle)])
+  }
+  return [{
+    type: 'polyline',
+    shape: { points },
+    style: { fill: 'rgba(230, 162, 60, 0.08)', stroke: '#E6A23C', lineWidth: 1.5 },
+    silent: true,
+  }]
+}
+
+/** 斐波那契回撤 */
+function buildFibonacci(c: echarts.ECharts, el: TwoPointElement): GE[] {
+  const s = toPixel(c, el.start), e = toPixel(c, el.end)
+  if (!s || !e) return []
+
+  let gridLeft = 60, gridRight = 800
+  try {
+    const opt = c.getOption() as { xAxis?: Array<{ data?: string[] }> }
+    const xData = opt?.xAxis?.[0]?.data
+    if (xData && xData.length > 0) {
+      const lp = c.convertToPixel({ seriesIndex: 0 }, [0, 0])
+      const rp = c.convertToPixel({ seriesIndex: 0 }, [xData.length - 1, 0])
+      if (lp && rp) { gridLeft = lp[0]; gridRight = rp[0] }
+    }
+  } catch { /* */ }
+
+  const high = el.start.value, low = el.end.value, range = high - low
+  const children: GE[] = []
+
   for (const level of FIB_LEVELS) {
-    const price = priceLow + priceRange * (1 - level)
-    const yPx = dataToPixel(chart, {
-      categoryIndex: element.start.categoryIndex,
-      value: price,
-    })
+    const price = low + range * (1 - level)
+    const yPx = toPixel(c, { categoryIndex: el.start.categoryIndex, value: price })
     if (!yPx) continue
-
     const y = yPx[1]
-    const color =
-      level === 0 || level === 1
-        ? '#FFD700'
-        : level === 0.5
-          ? '#FF6B6B'
-          : '#4ECDC4'
+    const color = level === 0 || level === 1 ? '#FFD700' : level === 0.5 ? '#FF6B6B' : '#4ECDC4'
+    children.push(
+      { type: 'line', shape: { x1: gridLeft, y1: y, x2: gridRight, y2: y }, style: { stroke: color, lineWidth: 1, lineDash: level === 0 || level === 1 ? undefined : [4, 4], opacity: 0.7 }, silent: true },
+      { type: 'text', x: gridRight + 4, y: y - 6, style: { text: `${(level * 100).toFixed(1)}% (${price.toFixed(2)})`, fill: color, fontSize: 10 }, silent: true },
+    )
+  }
+  children.push(ctrlCircle(s[0], s[1], '#FFD700'), ctrlCircle(e[0], e[1], '#FFD700'))
+  return [{ type: 'group', id: `d-${el.id}`, children }]
+}
 
-    // 水平线
+/** 三推形态 */
+function buildThreeDrives(c: echarts.ECharts, td: ThreeDrivesData): GE[] {
+  const p1 = toPixel(c, td.drive1)
+  const p2 = toPixel(c, td.pullback1)
+  const p3 = toPixel(c, td.drive2)
+  const p4 = toPixel(c, td.pullback2)
+  const p5 = toPixel(c, td.drive3)
+  const pts = [p1, p2, p3, p4, p5]
+  // 至少需要前两个点才能画
+  if (!p1 || !p2) return []
+
+  const available = pts.filter(Boolean) as [number, number][]
+  const children: GE[] = []
+  const color = '#CE93D8'
+
+  // 连线：依次连接已有的点
+  for (let i = 0; i < available.length - 1; i++) {
     children.push({
       type: 'line',
-      shape: { x1: gridLeft, y1: y, x2: gridRight, y2: y },
-      style: {
-        stroke: color,
-        lineWidth: 1,
-        lineDash: level === 0 || level === 1 ? undefined : [4, 4],
-        opacity: 0.7,
-      },
-      silent: true,
-    })
-
-    // 比例标注文字
-    children.push({
-      type: 'text',
-      x: gridRight + 4,
-      y: y - 6,
-      style: {
-        text: `${(level * 100).toFixed(1)}% (${price.toFixed(2)})`,
-        fill: color,
-        fontSize: 10,
-      },
+      shape: { x1: available[i][0], y1: available[i][1], x2: available[i + 1][0], y2: available[i + 1][1] },
+      style: { stroke: color, lineWidth: 2 },
       silent: true,
     })
   }
 
-  // 起止控制圆
-  children.push(
-    {
-      type: 'circle',
-      shape: { cx: startPx[0], cy: startPx[1], r: CONTROL_POINT_RADIUS },
-      style: { fill: '#FFD700', stroke: '#fff', lineWidth: 1 },
-      silent: true,
-    },
-    {
-      type: 'circle',
-      shape: { cx: endPx[0], cy: endPx[1], r: CONTROL_POINT_RADIUS },
-      style: { fill: '#FFD700', stroke: '#fff', lineWidth: 1 },
-      silent: true,
-    }
-  )
+  // 控制点
+  for (const pt of available) {
+    children.push(ctrlCircle(pt[0], pt[1], color))
+  }
 
-  return [{ type: 'group', id: `drawing-${element.id}`, children }]
+  // 比例标注（需要至少 3 个点）
+  const dataPts = [td.drive1, td.pullback1, td.drive2, td.pullback2, td.drive3]
+  const pixPts = [p1, p2, p3, p4, p5]
+
+  // drive1→pullback1→drive2 回撤比
+  if (p1 && p2 && p3) {
+    const retrace1 = Math.abs(dataPts[1].value - dataPts[0].value) / Math.abs(dataPts[2].value - dataPts[0].value)
+    const midX = (pixPts[1]![0] + pixPts[0]![0]) / 2
+    const midY = (pixPts[1]![1] + pixPts[0]![1]) / 2
+    children.push({
+      type: 'text', x: midX + 8, y: midY - 10,
+      style: { text: `${(retrace1 * 100).toFixed(1)}%`, fill: '#CE93D8', fontSize: 10, fontWeight: 'bold' },
+      silent: true,
+    })
+  }
+
+  // drive2→pullback2→drive3 回撤比
+  if (p3 && p4 && p5) {
+    const retrace2 = Math.abs(dataPts[3].value - dataPts[2].value) / Math.abs(dataPts[4].value - dataPts[2].value)
+    const midX = (pixPts[3]![0] + pixPts[2]![0]) / 2
+    const midY = (pixPts[3]![1] + pixPts[2]![1]) / 2
+    children.push({
+      type: 'text', x: midX + 8, y: midY - 10,
+      style: { text: `${(retrace2 * 100).toFixed(1)}%`, fill: '#CE93D8', fontSize: 10, fontWeight: 'bold' },
+      silent: true,
+    })
+  }
+
+  // drive1→drive2 扩展比
+  if (p1 && p2 && p3) {
+    const ratio = Math.abs(dataPts[2].value - dataPts[0].value) / Math.abs(dataPts[1].value - dataPts[0].value || 1)
+    children.push({
+      type: 'text', x: pixPts[2]![0] + 8, y: pixPts[2]![1],
+      style: { text: `D2 (${ratio.toFixed(3)}x)`, fill: '#AB47BC', fontSize: 10 },
+      silent: true,
+    })
+  }
+
+  // drive2→drive3 扩展比（类比 drive1→drive2）
+  if (p3 && p5 && p4) {
+    const ratio = Math.abs(dataPts[4].value - dataPts[2].value) / Math.abs(dataPts[3].value - dataPts[2].value || 1)
+    children.push({
+      type: 'text', x: pixPts[4]![0] + 8, y: pixPts[4]![1],
+      style: { text: `D3 (${ratio.toFixed(3)}x)`, fill: '#AB47BC', fontSize: 10 },
+      silent: true,
+    })
+  }
+
+  // "三推" 标签
+  if (available.length >= 2) {
+    children.push({
+      type: 'text', x: available[0][0], y: available[0][1] - 16,
+      style: { text: '三推 (Three Drives)', fill: '#CE93D8', fontSize: 11, fontWeight: 'bold' },
+      silent: true,
+    })
+  }
+
+  return [{ type: 'group', id: `d-${td.id}`, children }]
 }
 
-// ========================
-// 核心渲染调度
-// ========================
+// ================================================================
+// 统一渲染调度
+// ================================================================
+
+const twoPointBuilders: Record<string, (c: echarts.ECharts, el: TwoPointElement) => GE[]> = {
+  trendLine: buildTrendLine,
+  horizontalLine: buildHorizontalLine,
+  rectangle: buildRectangle,
+  ellipse: buildEllipse,
+  fibonacciRetracement: buildFibonacci,
+}
 
 /**
- * updateGraphic —— 统一渲染调度函数
+ * 跟踪上一次渲染的 graphic 元素 ID 集合
+ * 用于判断是否需要 replaceMerge（仅在元素被移除时使用）
+ */
+let lastGraphicIds = new Set<string>()
+
+/**
+ * updateGraphic —— 将所有绘图元素的逻辑坐标实时转为像素坐标并渲染
  *
- * 遍历所有绘图元素，将逻辑数据坐标通过 convertToPixel 实时转为像素坐标，
- * 构建 graphic 配置并通过 setOption 更新到图表上。
+ * 调用时机：元素增删改 / dataZoom / resize / 鼠标移动预览
  *
- * 此函数在以下时机被调用：
- * 1. 绘图元素增删改时
- * 2. dataZoom 事件触发时（用户缩放/平移 K 线图）
- * 3. resize 事件触发时（窗口大小变化）
- * 4. 拖拽过程中的每一帧 mousemove
+ * 关键优化：
+ * 1. 无绘图元素且上次也没有时，跳过 setOption 调用
+ * 2. 仅当有元素被移除时使用 replaceMerge（清除旧的 graphic group）
+ *    否则使用普通 merge —— 避免 replaceMerge 导致先清除再重建的一帧闪烁
  */
 function updateGraphic(
   chart: echarts.ECharts,
   elements: DrawingElement[],
-  /** 正在绘制中的临时线段（鼠标尚未松开） */
-  tempElement?: DrawingElement | null
+  temp?: DrawingElement | null,
 ): void {
-  const allElements = tempElement ? [...elements, tempElement] : elements
-  const graphicChildren: GraphicElement[] = []
-
-  for (const el of allElements) {
-    if (el.type === 'trendLine') {
-      graphicChildren.push(...buildTrendLineGraphic(chart, el))
-    } else if (el.type === 'fibonacciRetracement') {
-      graphicChildren.push(...buildFibonacciGraphic(chart, el))
+  const all = temp ? [...elements, temp] : elements
+  const graphic: GE[] = []
+  for (const el of all) {
+    if (el.type === 'threeDrives') {
+      graphic.push(...buildThreeDrives(chart, el))
+    } else {
+      const builder = twoPointBuilders[el.type]
+      if (builder) graphic.push(...builder(chart, el))
     }
   }
 
-  /**
-   * 使用 setOption 的 replaceMerge 策略更新 graphic：
-   * - 清除所有旧的 graphic 元素
-   * - 用新计算的像素坐标重新构建
-   *
-   * 这确保了每次 dataZoom 后，所有图形都基于最新的坐标系重新定位。
-   */
-  chart.setOption(
-    { graphic: graphicChildren },
-    { replaceMerge: ['graphic'] }
-  )
+  // 收集当前所有 graphic group 的 id
+  const currentIds = new Set<string>()
+  for (const g of graphic) {
+    if (g.id) currentIds.add(g.id)
+  }
+
+  // 无元素且上次也无元素 → 不调用 setOption，避免干扰渲染
+  if (currentIds.size === 0 && lastGraphicIds.size === 0) return
+
+  // 判断是否有元素被移除（旧 id 不在新集合中）
+  let hasRemoval = false
+  for (const oldId of lastGraphicIds) {
+    if (!currentIds.has(oldId)) {
+      hasRemoval = true
+      break
+    }
+  }
+
+  lastGraphicIds = currentIds
+
+  if (hasRemoval) {
+    // 有元素被移除 → 使用 replaceMerge 清除旧 graphic
+    chart.setOption({ graphic }, { replaceMerge: ['graphic'] })
+  } else {
+    // 仅更新/新增 → 使用普通 merge，避免闪烁
+    chart.setOption({ graphic })
+  }
 }
 
-// ========================
+/** 构造三推临时预览元素（已收集的点 + 当前鼠标位置） */
+function buildThreeDrivesTemp(collectedPoints: DataPoint[], current: DataPoint): ThreeDrivesData {
+  const pts = [...collectedPoints, current]
+  // 填充不够 5 个点的位置用 current
+  while (pts.length < 5) pts.push(current)
+  return {
+    id: '__temp__',
+    type: 'threeDrives',
+    drive1: pts[0],
+    pullback1: pts[1],
+    drive2: pts[2],
+    pullback2: pts[3],
+    drive3: pts[4],
+  }
+}
+
+// ================================================================
 // 主 Hook
-// ========================
+// ================================================================
 
 export interface UseChartDrawingReturn {
-  /** 当前交互状态 */
   interactionState: InteractionState
-  /** 已绘制的元素列表 */
   elements: DrawingElement[]
-  /** 当前选中的绘图工具（null 表示未激活绘图模式） */
   activeTool: DrawingToolType | null
-  /** 激活绘图工具 */
   setActiveTool: (tool: DrawingToolType | null) => void
-  /** 清除所有绘图元素 */
   clearAll: () => void
-  /** 删除指定绘图元素 */
   removeElement: (id: string) => void
-  /** 将 Hook 绑定到 ECharts 实例（在实例可用时调用） */
   bindChart: (chart: echarts.ECharts) => void
-  /** 解绑（在实例销毁前调用） */
   unbindChart: () => void
 }
 
 export function useChartDrawing(): UseChartDrawingReturn {
-  // ===== 状态 =====
-  const [interactionState, setInteractionState] =
-    useState<InteractionState>('IDLE')
+  const [interactionState, setInteractionState] = useState<InteractionState>('IDLE')
   const [elements, setElements] = useState<DrawingElement[]>([])
-  const [activeTool, setActiveTool] = useState<DrawingToolType | null>(null)
+  const [activeTool, setActiveToolState] = useState<DrawingToolType | null>(null)
 
-  // ===== Refs（避免闭包陷阱） =====
   const chartRef = useRef<echarts.ECharts | null>(null)
   const elementsRef = useRef<DrawingElement[]>([])
   const activeToolRef = useRef<DrawingToolType | null>(null)
   const stateRef = useRef<InteractionState>('IDLE')
-  const tempElementRef = useRef<DrawingElement | null>(null)
-  const dragTargetRef = useRef<DragTarget | null>(null)
-  /** 绘图起点（DRAWING 状态下的第一个点击位置） */
   const drawStartRef = useRef<DataPoint | null>(null)
+  /** 多点绘图已收集的点（三推需要 5 个点） */
+  const drawPointsRef = useRef<DataPoint[]>([])
+  const dragTargetRef = useRef<DragTarget | null>(null)
+  /** 当前临时预览元素（绘图过程中），确保 dataZoom / resize 等重绘时不丢失 */
+  const tempElementRef = useRef<DrawingElement | null>(null)
 
-  // 同步 ref
-  useEffect(() => {
-    elementsRef.current = elements
-  }, [elements])
-  useEffect(() => {
-    activeToolRef.current = activeTool
-  }, [activeTool])
-  useEffect(() => {
-    stateRef.current = interactionState
-  }, [interactionState])
+  // 同步 ref（避免事件回调中的闭包陷阱）
+  useEffect(() => { elementsRef.current = elements }, [elements])
+  useEffect(() => { stateRef.current = interactionState }, [interactionState])
 
-  // ========================
-  // 原生交互拦截
-  // ========================
-
-  /**
-   * 切换 ECharts 原生交互的启用/禁用状态
-   *
-   * 当用户进入 DRAWING 或 DRAGGING 状态时，必须禁用：
-   * - dataZoom 的 inside 类型（阻止拖拽平移冲突）
-   * - tooltip（阻止十字准线干扰画笔）
-   *
-   * 当回到 IDLE 状态时，恢复原生交互。
-   */
-  const setNativeInteraction = useCallback((enabled: boolean) => {
-    const chart = chartRef.current
-    if (!chart) return
-
-    chart.setOption({
-      tooltip: { show: enabled },
-      dataZoom: [
-        // inside 类型：控制拖拽平移
-        { type: 'inside', disabled: !enabled },
-        // slider 类型：保持可用（它在图表底部，不冲突）
-        { type: 'slider' },
-      ],
-    })
+  /** 设置工具并重置绘图状态 */
+  const setActiveTool = useCallback((tool: DrawingToolType | null) => {
+    activeToolRef.current = tool
+    setActiveToolState(tool)
+    // 切换工具时取消正在进行的绘制
+    drawStartRef.current = null
+    drawPointsRef.current = []
+    tempElementRef.current = null
+    if (stateRef.current === 'DRAWING') {
+      setInteractionState('IDLE')
+      const c = chartRef.current
+      if (c) { setNativeInteraction(c, true); updateGraphic(c, elementsRef.current) }
+    }
   }, [])
 
-  // ========================
-  // 命中检测（在像素空间中执行）
-  // ========================
+  // ================================================================
+  // 原生交互拦截
+  // ================================================================
 
   /**
-   * 对所有已绘制元素执行命中检测
+   * 进入 DRAWING / DRAGGING 时禁用 dataZoom inside + tooltip
+   * 回到 IDLE 时恢复
    *
-   * @returns 命中的拖拽目标信息，或 null
+   * 注意：只修改 inside 型 dataZoom 的 disabled 属性，
+   * 不传入完整数组，避免覆盖 slider 的颜色/位置等配置导致图表变黑白。
    */
-  const hitTest = useCallback(
-    (mx: number, my: number): DragTarget | null => {
-      const chart = chartRef.current
-      if (!chart) return null
+  function setNativeInteraction(chart: echarts.ECharts, enabled: boolean) {
+    // 从当前配置中读取 dataZoom，只修改 inside 类型的 disabled
+    const currentDZ = (chart.getOption() as { dataZoom?: Array<{ type?: string }> }).dataZoom || []
+    const patchedDZ = currentDZ.map(dz =>
+      dz.type === 'inside' ? { ...dz, disabled: !enabled } : dz
+    )
+    chart.setOption({
+      tooltip: { show: enabled },
+      dataZoom: patchedDZ,
+    })
+  }
 
-      for (const el of elementsRef.current) {
-        const startPx = dataToPixel(chart, el.start)
-        const endPx = dataToPixel(chart, el.end)
-        if (!startPx || !endPx) continue
+  // ================================================================
+  // 命中检测
+  // ================================================================
 
-        // 先检测控制点（优先级高于线段）
-        if (hitTestControlPoint(mx, my, startPx[0], startPx[1])) {
-          return {
-            elementId: el.id,
-            handle: 'start',
-            dragStartData: pixelToData(chart, mx, my)!,
-            originalElement: structuredClone(el),
+  const hitTest = useCallback((mx: number, my: number): DragTarget | null => {
+    const chart = chartRef.current
+    if (!chart) return null
+
+    for (const el of elementsRef.current) {
+      // === 三推：5 个控制点 + 连线命中 ===
+      if (el.type === 'threeDrives') {
+        const td = el as ThreeDrivesData
+        const handles: Array<{ key: DragTarget['handle']; pt: DataPoint }> = [
+          { key: 'drive1', pt: td.drive1 },
+          { key: 'pullback1', pt: td.pullback1 },
+          { key: 'drive2', pt: td.drive2 },
+          { key: 'pullback2', pt: td.pullback2 },
+          { key: 'drive3', pt: td.drive3 },
+        ]
+        const pxPts = handles.map(h => ({ ...h, px: toPixel(chart, h.pt) }))
+        // 控制点命中
+        for (const { key, px } of pxPts) {
+          if (px && hitCircle(mx, my, px[0], px[1])) {
+            return { elementId: el.id, handle: key, dragStartData: toData(chart, mx, my)!, originalElement: structuredClone(el) }
           }
         }
-        if (hitTestControlPoint(mx, my, endPx[0], endPx[1])) {
-          return {
-            elementId: el.id,
-            handle: 'end',
-            dragStartData: pixelToData(chart, mx, my)!,
-            originalElement: structuredClone(el),
+        // 连线命中
+        const validPx = pxPts.filter(p => p.px).map(p => p.px!)
+        for (let i = 0; i < validPx.length - 1; i++) {
+          if (hitLine(mx, my, validPx[i][0], validPx[i][1], validPx[i + 1][0], validPx[i + 1][1])) {
+            return { elementId: el.id, handle: 'body', dragStartData: toData(chart, mx, my)!, originalElement: structuredClone(el) }
           }
         }
-
-        // 检测线段（仅趋势线有连接线命中）
-        if (
-          el.type === 'trendLine' &&
-          hitTestLine(mx, my, startPx[0], startPx[1], endPx[0], endPx[1])
-        ) {
-          return {
-            elementId: el.id,
-            handle: 'body',
-            dragStartData: pixelToData(chart, mx, my)!,
-            originalElement: structuredClone(el),
-          }
-        }
+        continue
       }
 
-      return null
-    },
-    []
-  )
+      // === 双点图形 ===
+      const tpEl = el as TwoPointElement
+      const sp = toPixel(chart, tpEl.start), ep = toPixel(chart, tpEl.end)
+      if (!sp || !ep) continue
 
-  // ========================
-  // ZRender 事件处理器
-  // ========================
+      // 控制点优先
+      if (hitCircle(mx, my, sp[0], sp[1])) {
+        return { elementId: el.id, handle: 'start', dragStartData: toData(chart, mx, my)!, originalElement: structuredClone(el) }
+      }
+      if (hitCircle(mx, my, ep[0], ep[1])) {
+        return { elementId: el.id, handle: 'end', dragStartData: toData(chart, mx, my)!, originalElement: structuredClone(el) }
+      }
+
+      // 图形体命中
+      let bodyHit = false
+      if (el.type === 'trendLine' || el.type === 'horizontalLine') {
+        bodyHit = hitLine(mx, my, sp[0], sp[1], ep[0], ep[1])
+      } else if (el.type === 'rectangle') {
+        bodyHit = hitRectEdge(mx, my, sp[0], sp[1], ep[0], ep[1])
+      } else if (el.type === 'ellipse') {
+        bodyHit = hitRectEdge(mx, my, sp[0], sp[1], ep[0], ep[1])
+      } else if (el.type === 'fibonacciRetracement') {
+        bodyHit = hitLine(mx, my, sp[0], sp[1], ep[0], ep[1])
+      }
+
+      if (bodyHit) {
+        return { elementId: el.id, handle: 'body', dragStartData: toData(chart, mx, my)!, originalElement: structuredClone(el) }
+      }
+    }
+    return null
+  }, [])
+
+  // ================================================================
+  // ZRender 事件处理（点击-点击交互模型）
+  // ================================================================
 
   /**
-   * mousedown 事件处理
+   * click 事件 —— 核心绘图交互
    *
-   * 逻辑分支：
-   * 1. IDLE + 有激活工具 → 进入 DRAWING，记录起点
-   * 2. IDLE + 无激活工具 → 执行命中检测，命中则进入 DRAGGING
-   * 3. DRAWING / DRAGGING → 不处理（由 mousemove/mouseup 接管）
+   * 富途式交互：
+   *   IDLE + 有工具 + click → 记录起点，进入 DRAWING
+   *   DRAWING + click → 记录终点，创建元素，回到 IDLE
+   *   水平线特殊：单击即完成
    */
-  const onMouseDown = useCallback(
-    (e: { offsetX: number; offsetY: number }) => {
-      const chart = chartRef.current
-      if (!chart) return
+  /** 完成绘制：创建元素、重置状态 */
+  const finishDrawing = useCallback((chart: echarts.ECharts, newEl: DrawingElement) => {
+    tempElementRef.current = null
+    setElements(prev => {
+      const next = [...prev, newEl]
+      updateGraphic(chart, next)
+      return next
+    })
+    drawStartRef.current = null
+    drawPointsRef.current = []
+    setInteractionState('IDLE')
+    setNativeInteraction(chart, true)
+    activeToolRef.current = null
+    setActiveToolState(null)
+  }, [])
 
-      const mx = e.offsetX
-      const my = e.offsetY
+  const onClick = useCallback((e: { offsetX: number; offsetY: number }) => {
+    const chart = chartRef.current
+    if (!chart) return
+    const tool = activeToolRef.current
+    const point = toData(chart, e.offsetX, e.offsetY)
+    if (!point) return
 
-      if (stateRef.current === 'IDLE') {
-        if (activeToolRef.current) {
-          // ===== 进入绘图模式 =====
-          const dataPoint = pixelToData(chart, mx, my)
-          if (!dataPoint) return
+    if (stateRef.current === 'IDLE' && tool) {
+      // ===== 水平线：单击即完成 =====
+      if (tool === 'horizontalLine') {
+        const id = uuidv4()
+        const opt = chart.getOption() as { xAxis?: Array<{ data?: string[] }> }
+        const xLen = opt?.xAxis?.[0]?.data?.length ?? 100
+        const newEl: DrawingElement = {
+          id, type: 'horizontalLine',
+          start: { categoryIndex: 0, value: point.value },
+          end: { categoryIndex: xLen - 1, value: point.value },
+        }
+        finishDrawing(chart, newEl)
+        return
+      }
 
-          drawStartRef.current = dataPoint
-          setInteractionState('DRAWING')
-          // 禁用原生交互，防止拖拽冲突
-          setNativeInteraction(false)
+      // ===== 三推：第一个点 =====
+      if (tool === 'threeDrives') {
+        drawPointsRef.current = [point]
+        setInteractionState('DRAWING')
+        setNativeInteraction(chart, false)
+        const tempEl = buildThreeDrivesTemp([point], point)
+        tempElementRef.current = tempEl
+        updateGraphic(chart, elementsRef.current, tempEl)
+        return
+      }
+
+      // ===== 双点工具：第一次点击记录起点 =====
+      drawStartRef.current = point
+      setInteractionState('DRAWING')
+      setNativeInteraction(chart, false)
+    } else if (stateRef.current === 'DRAWING') {
+      // ===== 三推：收集后续点 =====
+      if (tool === 'threeDrives') {
+        const pts = drawPointsRef.current
+        pts.push(point)
+        if (pts.length >= 5) {
+          // 5 个点收齐，创建三推元素
+          finishDrawing(chart, {
+            id: uuidv4(),
+            type: 'threeDrives',
+            drive1: pts[0],
+            pullback1: pts[1],
+            drive2: pts[2],
+            pullback2: pts[3],
+            drive3: pts[4],
+          })
         } else {
-          // ===== 尝试命中已有元素，进入拖拽模式 =====
-          const target = hitTest(mx, my)
-          if (target) {
-            dragTargetRef.current = target
-            setInteractionState('DRAGGING')
-            setNativeInteraction(false)
-          }
+          const tempEl = buildThreeDrivesTemp(pts, point)
+          tempElementRef.current = tempEl
+          updateGraphic(chart, elementsRef.current, tempEl)
         }
+        return
       }
-    },
-    [hitTest, setNativeInteraction]
-  )
+
+      // ===== 双点工具：第二次点击确认终点 =====
+      if (drawStartRef.current) {
+        const start = drawStartRef.current
+        const newEl: DrawingElement = { id: uuidv4(), type: tool!, start, end: point } as DrawingElement
+        finishDrawing(chart, newEl)
+      }
+    }
+  }, [finishDrawing])
 
   /**
-   * mousemove 事件处理
-   *
-   * DRAWING 状态：
-   *   实时更新临时元素的终点，调用 updateGraphic 渲染预览线段。
-   *
-   * DRAGGING 状态：
-   *   根据拖拽目标类型（start/end/body），实时更新元素数据坐标，
-   *   调用 updateGraphic 渲染拖拽结果。
+   * mousemove —— 绘图预览 + 拖拽更新
    */
   const onMouseMove = useCallback((e: { offsetX: number; offsetY: number }) => {
     const chart = chartRef.current
     if (!chart) return
+    const current = toData(chart, e.offsetX, e.offsetY)
+    if (!current) return
 
-    const mx = e.offsetX
-    const my = e.offsetY
-    const currentData = pixelToData(chart, mx, my)
-    if (!currentData) return
+    // ===== DRAWING 预览 =====
+    if (stateRef.current === 'DRAWING' && activeToolRef.current) {
+      // 三推多点预览
+      if (activeToolRef.current === 'threeDrives' && drawPointsRef.current.length > 0) {
+        const temp = buildThreeDrivesTemp(drawPointsRef.current, current)
+        tempElementRef.current = temp
+        updateGraphic(chart, elementsRef.current, temp)
+        return
+      }
+      // 双点工具预览
+      if (drawStartRef.current) {
+        const temp: DrawingElement = {
+          id: '__temp__',
+          type: activeToolRef.current,
+          start: drawStartRef.current,
+          end: current,
+        } as DrawingElement
+        tempElementRef.current = temp
+        updateGraphic(chart, elementsRef.current, temp)
+        return
+      }
+    }
 
-    if (stateRef.current === 'DRAWING' && drawStartRef.current) {
-      // ===== 绘图预览 =====
-      const tool = activeToolRef.current
-      if (!tool) return
+    // ===== DRAGGING 更新 =====
+    if (stateRef.current === 'DRAGGING' && dragTargetRef.current) {
+      const { elementId, handle, dragStartData, originalElement } = dragTargetRef.current
 
-      const tempEl: DrawingElement =
-        tool === 'trendLine'
-          ? {
-              id: '__temp__',
-              type: 'trendLine',
-              start: drawStartRef.current,
-              end: currentData,
-            }
-          : {
-              id: '__temp__',
-              type: 'fibonacciRetracement',
-              start: drawStartRef.current,
-              end: currentData,
-            }
-
-      tempElementRef.current = tempEl
-      updateGraphic(chart, elementsRef.current, tempEl)
-    } else if (stateRef.current === 'DRAGGING' && dragTargetRef.current) {
-      // ===== 拖拽更新 =====
-      const { elementId, handle, dragStartData, originalElement } =
-        dragTargetRef.current
-
-      setElements((prev) =>
-        prev.map((el) => {
-          if (el.id !== elementId) return el
-
-          if (handle === 'start') {
-            // 拖拽起点控制圆
-            return { ...el, start: currentData }
-          } else if (handle === 'end') {
-            // 拖拽终点控制圆
-            return { ...el, end: currentData }
-          } else {
-            // 整体移动：计算逻辑坐标偏移量
-            const dCat =
-              currentData.categoryIndex - dragStartData.categoryIndex
-            const dVal = currentData.value - dragStartData.value
-            return {
-              ...el,
-              start: {
-                categoryIndex: originalElement.start.categoryIndex + dCat,
-                value: originalElement.start.value + dVal,
-              },
-              end: {
-                categoryIndex: originalElement.end.categoryIndex + dCat,
-                value: originalElement.end.value + dVal,
-              },
-            }
-          }
-        })
-      )
-
-      // 立即重绘（state 更新是异步的，这里直接基于最新数据渲染）
-      const updated = elementsRef.current.map((el) => {
+      const updated = elementsRef.current.map(el => {
         if (el.id !== elementId) return el
-        if (handle === 'start') return { ...el, start: currentData }
-        if (handle === 'end') return { ...el, end: currentData }
-        const dCat = currentData.categoryIndex - dragStartData.categoryIndex
-        const dVal = currentData.value - dragStartData.value
+
+        // === 三推拖拽 ===
+        if (el.type === 'threeDrives') {
+          const td = el as ThreeDrivesData
+          const orig = originalElement as ThreeDrivesData
+          // 单个控制点拖拽
+          const driveHandles = ['drive1', 'pullback1', 'drive2', 'pullback2', 'drive3'] as const
+          if ((driveHandles as readonly string[]).includes(handle)) {
+            return { ...td, [handle]: current }
+          }
+          // body: 整体平移
+          const dCat = current.categoryIndex - dragStartData.categoryIndex
+          const dVal = current.value - dragStartData.value
+          const shift = (o: DataPoint): DataPoint => ({
+            categoryIndex: o.categoryIndex + dCat, value: o.value + dVal,
+          })
+          return {
+            ...td,
+            drive1: shift(orig.drive1),
+            pullback1: shift(orig.pullback1),
+            drive2: shift(orig.drive2),
+            pullback2: shift(orig.pullback2),
+            drive3: shift(orig.drive3),
+          }
+        }
+
+        // === 双点图形拖拽 ===
+        const tpEl = el as TwoPointElement
+        const tpOrig = originalElement as TwoPointElement
+        if (handle === 'start') return { ...tpEl, start: current }
+        if (handle === 'end') return { ...tpEl, end: current }
+        // body: 整体平移
+        const dCat = current.categoryIndex - dragStartData.categoryIndex
+        const dVal = current.value - dragStartData.value
         return {
-          ...el,
-          start: {
-            categoryIndex: originalElement.start.categoryIndex + dCat,
-            value: originalElement.start.value + dVal,
-          },
-          end: {
-            categoryIndex: originalElement.end.categoryIndex + dCat,
-            value: originalElement.end.value + dVal,
-          },
+          ...tpEl,
+          start: { categoryIndex: tpOrig.start.categoryIndex + dCat, value: tpOrig.start.value + dVal },
+          end: { categoryIndex: tpOrig.end.categoryIndex + dCat, value: tpOrig.end.value + dVal },
         }
       })
+      // 直接重绘（不走 setState 以避免延迟）
       updateGraphic(chart, updated)
+      elementsRef.current = updated
     }
   }, [])
 
   /**
-   * mouseup 事件处理
-   *
-   * DRAWING 状态：确认终点，创建正式绘图元素，回到 IDLE。
-   * DRAGGING 状态：结束拖拽，回到 IDLE。
+   * mousedown —— 拖拽开始（仅在无工具激活时）
    */
-  const onMouseUp = useCallback(
-    (e: { offsetX: number; offsetY: number }) => {
-      const chart = chartRef.current
-      if (!chart) return
+  const onMouseDown = useCallback((e: { offsetX: number; offsetY: number }) => {
+    const chart = chartRef.current
+    if (!chart || activeToolRef.current || stateRef.current !== 'IDLE') return
 
-      if (stateRef.current === 'DRAWING' && drawStartRef.current) {
-        const endData = pixelToData(chart, e.offsetX, e.offsetY)
-        if (endData) {
-          const tool = activeToolRef.current
-          const id = uuidv4()
+    const target = hitTest(e.offsetX, e.offsetY)
+    if (target) {
+      dragTargetRef.current = target
+      setInteractionState('DRAGGING')
+      setNativeInteraction(chart, false)
+    }
+  }, [hitTest])
 
-          const newElement: DrawingElement =
-            tool === 'fibonacciRetracement'
-              ? {
-                  id,
-                  type: 'fibonacciRetracement',
-                  start: drawStartRef.current,
-                  end: endData,
-                }
-              : {
-                  id,
-                  type: 'trendLine',
-                  start: drawStartRef.current,
-                  end: endData,
-                }
+  /**
+   * mouseup —— 拖拽结束
+   */
+  const onMouseUp = useCallback(() => {
+    const chart = chartRef.current
+    if (!chart || stateRef.current !== 'DRAGGING') return
 
-          setElements((prev) => {
-            const next = [...prev, newElement]
-            // 渲染正式元素（清除临时元素）
-            updateGraphic(chart, next)
-            return next
-          })
+    // 将 ref 中的最新数据同步到 state
+    setElements([...elementsRef.current])
+    dragTargetRef.current = null
+    setInteractionState('IDLE')
+    setNativeInteraction(chart, true)
+  }, [])
+
+  // ================================================================
+  // ESC 键取消绘制
+  // ================================================================
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        const chart = chartRef.current
+        if (stateRef.current === 'DRAWING' && chart) {
+          drawStartRef.current = null
+          drawPointsRef.current = []
+          tempElementRef.current = null
+          setInteractionState('IDLE')
+          setNativeInteraction(chart, true)
+          updateGraphic(chart, elementsRef.current) // 清除预览
         }
-
-        // 清除临时状态
-        tempElementRef.current = null
-        drawStartRef.current = null
+        activeToolRef.current = null
+        setActiveToolState(null)
       }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
 
-      if (stateRef.current === 'DRAGGING') {
-        dragTargetRef.current = null
-      }
+  // ================================================================
+  // 绑定 / 解绑
+  // ================================================================
 
-      // 回到 IDLE，恢复原生交互
-      setInteractionState('IDLE')
-      setNativeInteraction(true)
-    },
-    [setNativeInteraction]
-  )
+  const bindChart = useCallback((chart: echarts.ECharts) => {
+    chartRef.current = chart
+    const zr = chart.getZr()
+    zr.on('click', onClick)
+    zr.on('mousemove', onMouseMove)
+    zr.on('mousedown', onMouseDown)
+    zr.on('mouseup', onMouseUp)
 
-  // ========================
-  // 绑定 / 解绑 ECharts 实例
-  // ========================
+    // dataZoom 事件：缩放/平移后重新计算像素坐标（保留临时预览）
+    chart.on('dataZoom', () => updateGraphic(chart, elementsRef.current, tempElementRef.current))
 
-  /**
-   * bindChart —— 将 Hook 绑定到 ECharts 实例
-   *
-   * 执行以下操作：
-   * 1. 获取底层 ZRender 实例，绑定 mousedown/mousemove/mouseup
-   * 2. 监听 ECharts 的 dataZoom 事件，在缩放/平移时重绘所有图形
-   * 3. 监听 resize 事件
-   */
-  const bindChart = useCallback(
-    (chart: echarts.ECharts) => {
-      chartRef.current = chart
+    // 劫持 resize 以在容器尺寸变化后重绘（保留临时预览）
+    const origResize = chart.resize.bind(chart)
+    chart.resize = (...args: Parameters<typeof chart.resize>) => {
+      origResize(...args)
+      requestAnimationFrame(() => updateGraphic(chart, elementsRef.current, tempElementRef.current))
+    }
+  }, [onClick, onMouseMove, onMouseDown, onMouseUp])
 
-      // ===== 获取 ZRender 实例，接管底层鼠标事件 =====
-      const zr = chart.getZr()
-
-      zr.on('mousedown', onMouseDown)
-      zr.on('mousemove', onMouseMove)
-      zr.on('mouseup', onMouseUp)
-
-      /**
-       * 监听 dataZoom 事件
-       *
-       * 当用户拖拽 DataZoom 滑块或使用鼠标滚轮缩放时，
-       * K 线图的坐标映射会发生变化。此时必须重新调用 updateGraphic，
-       * 将所有绘图元素的逻辑坐标重新映射为新的像素坐标，
-       * 确保线段"死死咬住"对应的 K 线柱子。
-       */
-      chart.on('dataZoom', () => {
-        updateGraphic(chart, elementsRef.current)
-      })
-
-      /**
-       * 监听 resize 事件（由 ResizeObserver 触发 chart.resize() 后抛出）
-       *
-       * 窗口或容器大小变化时，坐标映射同样改变，需重绘。
-       */
-      // ECharts 没有直接的 resize 事件，但 resize() 后 graphic 会被重置，
-      // 我们通过 ResizeObserver 在 resize 后手动触发重绘
-      const onResize = () => {
-        requestAnimationFrame(() => {
-          updateGraphic(chart, elementsRef.current)
-        })
-      }
-
-      // 使用 ECharts 内部的 resize 事件（部分版本支持）
-      // 同时也劫持 chart.resize 来确保兼容性
-      const originalResize = chart.resize.bind(chart)
-      chart.resize = (...args: Parameters<typeof chart.resize>) => {
-        originalResize(...args)
-        onResize()
-      }
-    },
-    [onMouseDown, onMouseMove, onMouseUp]
-  )
-
-  /**
-   * unbindChart —— 解绑所有事件监听
-   */
   const unbindChart = useCallback(() => {
     const chart = chartRef.current
     if (!chart) return
-
     const zr = chart.getZr()
-    zr.off('mousedown', onMouseDown)
+    zr.off('click', onClick)
     zr.off('mousemove', onMouseMove)
+    zr.off('mousedown', onMouseDown)
     zr.off('mouseup', onMouseUp)
     chart.off('dataZoom')
-
     chartRef.current = null
-  }, [onMouseDown, onMouseMove, onMouseUp])
+  }, [onClick, onMouseMove, onMouseDown, onMouseUp])
 
-  // ========================
+  // ================================================================
   // 元素操作
-  // ========================
+  // ================================================================
 
   const clearAll = useCallback(() => {
     setElements([])
-    const chart = chartRef.current
-    if (chart) {
-      updateGraphic(chart, [])
-    }
+    const c = chartRef.current
+    if (c) updateGraphic(c, [])
   }, [])
 
   const removeElement = useCallback((id: string) => {
-    setElements((prev) => {
-      const next = prev.filter((el) => el.id !== id)
-      const chart = chartRef.current
-      if (chart) {
-        updateGraphic(chart, next)
-      }
+    setElements(prev => {
+      const next = prev.filter(el => el.id !== id)
+      const c = chartRef.current
+      if (c) updateGraphic(c, next)
       return next
     })
   }, [])
 
-  // 当 elements 变化时（外部修改），同步渲染
+  // elements 变化时同步渲染（保留临时预览）
   useEffect(() => {
-    const chart = chartRef.current
-    if (chart && elements.length >= 0) {
-      updateGraphic(chart, elements)
-    }
+    const c = chartRef.current
+    if (c) updateGraphic(c, elements, tempElementRef.current)
   }, [elements])
 
   return {

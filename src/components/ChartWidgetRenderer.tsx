@@ -26,8 +26,8 @@ interface ChartWidgetRendererProps {
   editorElement: HTMLElement | null
 }
 
-/** 已挂载的 React Root 映射：uuid → Root */
-const mountedRoots = new Map<string, Root>()
+/** 已挂载的 React Root 映射：uuid → { root, element } */
+const mountedRoots = new Map<string, { root: Root; element: HTMLElement }>()
 
 /**
  * 默认图表配置缓存：uuid → EChartsCoreOption
@@ -81,10 +81,20 @@ export default function ChartWidgetRenderer({ editorElement }: ChartWidgetRender
 
       currentUuids.add(uuid)
 
-      // 如果已挂载，跳过
-      if (mountedRoots.has(uuid)) return
+      // 检查是否已挂载到同一个 DOM 元素
+      const existing = mountedRoots.get(uuid)
+      if (existing) {
+        if (existing.element === el) {
+          // 同一个 DOM 元素，跳过
+          return
+        }
+        // DOM 元素变了（CKEditor 拖拽/重排导致 View 重建）
+        // 必须卸载旧 root，在新元素上重新挂载
+        existing.root.unmount()
+        mountedRoots.delete(uuid)
+      }
 
-      // 新增的容器：创建 React Root 并渲染
+      // 创建 React Root 并渲染
       const symbol = el.getAttribute('data-chart-symbol') || 'STOCK'
       const options = getOrCreateOptions(uuid, symbol, el.dataset.chartOptions)
 
@@ -92,11 +102,11 @@ export default function ChartWidgetRenderer({ editorElement }: ChartWidgetRender
       root.render(
         <FinanceChartWidget uuid={uuid} options={options} symbol={symbol} />
       )
-      mountedRoots.set(uuid, root)
+      mountedRoots.set(uuid, { root, element: el })
     })
 
     // 卸载已消失的容器
-    for (const [uuid, root] of mountedRoots) {
+    for (const [uuid, { root }] of mountedRoots) {
       if (!currentUuids.has(uuid)) {
         root.unmount()
         mountedRoots.delete(uuid)
@@ -124,7 +134,7 @@ export default function ChartWidgetRenderer({ editorElement }: ChartWidgetRender
       observerRef.current?.disconnect()
 
       // 组件卸载时清理所有 React Root
-      for (const [uuid, root] of mountedRoots) {
+      for (const [uuid, { root }] of mountedRoots) {
         root.unmount()
         mountedRoots.delete(uuid)
       }
