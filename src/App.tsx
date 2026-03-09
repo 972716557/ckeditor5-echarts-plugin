@@ -14,7 +14,6 @@ import {
   Bold,
   Italic,
   Heading,
-  Undo,
   type EditorConfig,
 } from 'ckeditor5'
 import 'ckeditor5/ckeditor5.css'
@@ -26,6 +25,7 @@ export default function App() {
   const [editorElement, setEditorElement] = useState<HTMLElement | null>(null)
   const editorRef = useRef<ClassicEditor | null>(null)
   const [poolSize, setPoolSize] = useState(0)
+  const [editorError, setEditorError] = useState<string | null>(null)
 
   /** CKEditor 就绪回调 */
   const handleReady = useCallback((editor: ClassicEditor) => {
@@ -54,13 +54,13 @@ export default function App() {
 
   /** CKEditor 配置 */
   const editorConfig: EditorConfig = {
+    licenseKey: 'GPL',
     plugins: [
       Essentials,
       Paragraph,
       Bold,
       Italic,
       Heading,
-      Undo,
       FinanceChartPlugin,
     ],
     toolbar: [
@@ -96,8 +96,18 @@ export default function App() {
         <CKEditor
           editor={ClassicEditor}
           config={editorConfig}
+          data="<p>在此输入内容，或点击上方按钮插入股票走势图...</p>"
           onReady={handleReady}
+          onError={(error, { phase }) => {
+            console.error(`CKEditor ${phase} error:`, error)
+            setEditorError(`编辑器${phase === 'initialization' ? '初始化' : '运行时'}错误: ${error.message}`)
+          }}
         />
+        {editorError && (
+          <div style={{ color: '#f56c6c', padding: '12px', background: '#2a1a1a' }}>
+            {editorError}
+          </div>
+        )}
       </div>
 
       {/* 桥接层：监听 CKEditor 视图中的图表容器并挂载 React 组件 */}

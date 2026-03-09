@@ -164,6 +164,42 @@ const FinanceChartWidget = memo<FinanceChartWidgetProps>(({ uuid, options }) => 
     }
   }, [uuid])
 
+  /**
+   * MutationObserver：监听 CKEditor widget 包装层的 DOM 变化
+   *
+   * 问题：CKEditor 选中/拖拽 widget 时会重排 DOM（增删 class、移动子节点），
+   * 导致 ECharts Canvas 渲染上下文丢失，图表变空白。
+   * ResizeObserver 不会触发，因为容器尺寸并未改变。
+   *
+   * 解决：监听最近的 .ck-widget 祖先的 class/子节点变化，
+   * 变化后用双 rAF 等布局稳定再强制 resize。
+   */
+  useEffect(() => {
+    const mountEl = mountRef.current
+    if (!mountEl) return
+
+    const widgetWrapper = mountEl.closest('.ck-widget')
+    if (!widgetWrapper) return
+
+    const observer = new MutationObserver(() => {
+      // 双 requestAnimationFrame：
+      // 第一帧让浏览器完成布局计算，第二帧确认 DOM 稳定后再 resize
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          resizeInstance(uuid)
+        })
+      })
+    })
+
+    observer.observe(widgetWrapper, {
+      attributes: true,
+      attributeFilter: ['class'],
+      childList: true,
+    })
+
+    return () => observer.disconnect()
+  }, [uuid])
+
   return (
     <div style={{ position: 'relative' }}>
       {/* 绘图工具栏 */}

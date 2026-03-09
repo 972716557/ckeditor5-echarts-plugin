@@ -141,6 +141,9 @@ export function createStockChartOptions(
         axisLabel: { color: '#999' },
       },
     ],
+    animation: true,
+    animationDuration: 300,
+    animationDurationUpdate: 0,
     dataZoom: [
       {
         type: 'inside',

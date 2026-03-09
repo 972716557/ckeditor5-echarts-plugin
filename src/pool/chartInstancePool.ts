@@ -157,11 +157,21 @@ export function updateOptions(uuid: string, options: echarts.EChartsCoreOption):
 /**
  * 触发指定实例的 resize
  * 当容器尺寸变化时调用
+ *
+ * CKEditor 的 widget 拖拽/选中操作会导致 DOM 重排，
+ * 使 ECharts Canvas 渲染上下文丢失。
+ * 单纯 resize() 可能不够，需要额外调用 setOption 触发完整重绘。
  */
 export function resizeInstance(uuid: string): void {
   const entry = pool.get(uuid)
   if (entry && entry.mounted) {
     entry.instance.resize()
+    // 强制触发一次完整重绘（不改变任何配置，但让 ECharts 重新渲染所有系列）
+    // 这能修复 Canvas 上下文丢失后图表变空白的问题
+    const currentOption = entry.instance.getOption()
+    if (currentOption) {
+      entry.instance.setOption(currentOption)
+    }
   }
 }
 
